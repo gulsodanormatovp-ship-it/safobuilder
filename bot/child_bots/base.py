@@ -7,8 +7,6 @@ import logging
 import time
 from abc import ABC, abstractmethod
 from collections import defaultdict, deque
-from datetime import datetime
-from html import escape
 from typing import Any
 
 import httpx
@@ -17,18 +15,14 @@ logger = logging.getLogger("safobuilder.childbot")
 
 
 class ChildBot(ABC):
-    """
-    SafoBuilder Professional Child Bot Engine.
-
-    Barcha child botlar shu klassdan foydalanadi.
-    Mavjud child botlar bilan mos interfeys saqlangan.
-    """
+    """SafoBuilder uchun umumiy child bot dvigateli."""
 
     API_TIMEOUT = 20
     MAX_RETRIES = 3
     RATE_LIMIT = 8
     RATE_WINDOW = 10
     MAX_BROADCAST_USERS = 5000
+    MAX_SETTINGS_SIZE = 1_000_000
 
     LEVELS = [
         (0, "🆕 Yangi"),
@@ -41,8 +35,8 @@ class ChildBot(ABC):
     def __init__(self, bot_row):
         self.bot_row = bot_row
         self.token = bot_row.bot_token
-        self.settings: dict[str, Any] = self._load_settings(
-            bot_row.settings_json
+        self.settings = self._load_settings(
+            getattr(bot_row, "settings_json", "{}")
         )
 
         self.api_base = f"https://api.telegram.org/bot{self.token}"
@@ -50,28 +44,32 @@ class ChildBot(ABC):
         self._http: httpx.AsyncClient | None = None
         self._rate_history = defaultdict(deque)
         self._locks = defaultdict(asyncio.Lock)
-
         self._closed = False
 
-    # --------------------------------------------------
+    # ==================================================
     # SETTINGS
-    # --------------------------------------------------
+    # ==================================================
 
     @staticmethod
-    def _load_settings(raw):
+    def _load_settings(raw) -> dict:
         try:
             data = json.loads(raw or "{}")
             return data if isinstance(data, dict) else {}
         except (ValueError, TypeError):
-            logger.exception("Bot settings JSON buzilgan")
+            logger.exception("Settings JSON noto'g'ri")
             return {}
 
     async def save_settings(self, session):
-        self.bot_row.settings_json = json.dumps(
+        raw = json.dumps(
             self.settings,
             ensure_ascii=False,
             separators=(",", ":"),
         )
+
+        if len(raw.encode("utf-8")) > self.MAX_SETTINGS_SIZE:
+            raise ValueError("Bot sozlamalari hajmi juda katta")
+
+        self.bot_row.settings_json = raw
         session.add(self.bot_row)
 
     async def persist(self):
@@ -87,13 +85,13 @@ class ChildBot(ABC):
         if self._http and not self._http.is_closed:
             await self._http.aclose()
 
-    # --------------------------------------------------
+    # ==================================================
     # TELEGRAM API
-    # --------------------------------------------------
+    # ==================================================
 
     async def _client(self):
         if self._closed:
-            raise RuntimeError("Bot yopilgan")
+            raise RuntimeError("Bot HTTP klienti yopilgan")
 
         if self._http is None or self._http.is_closed:
             self._http = httpx.AsyncClient(
@@ -110,9 +108,6 @@ class ChildBot(ABC):
         return self._http
 
     async def call_api(self, method: str, **params) -> dict:
-        """
-        Telegram API uchun timeout, retry va 429 nazorati.
-        """
         client = await self._client()
         url = f"{self.api_base}/{method}"
 
@@ -121,16 +116,11 @@ class ChildBot(ABC):
                 response = await client.post(url, json=params)
 
                 if response.status_code == 429:
-                    try:
-                        retry_after = response.json().get(
-                            "parameters", {}
-                        ).get("retry_after", 2)
-                    except ValueError:
-                        retry_after = 2
-
-                    await asyncio.sleep(
-                        min(max(float(retry_after), 1), 30)
+                    data = response.json()
+                    delay = data.get("parameters", {}).get(
+                        "retry_after", 2
                     )
+                    await asyncio.sleep(min(max(float(delay), 1), 30))
                     continue
 
                 response.raise_for_status()
@@ -138,31 +128,31 @@ class ChildBot(ABC):
 
                 if not result.get("ok"):
                     logger.warning(
-                        "Telegram API xatosi: %s",
+                        "Telegram API: %s",
                         result.get("description", method),
                     )
 
                 return result
 
-            except (
-                httpx.TimeoutException,
-                httpx.NetworkError,
-            ):
+            except (httpx.TimeoutException, httpx.NetworkError):
                 if attempt == self.MAX_RETRIES - 1:
-                    logger.exception(
-                        "Telegram API ulanish xatosi: %s", method
-                    )
+                    logger.exception("Telegram API ulanish xatosi")
                     raise
 
                 await asyncio.sleep(2 ** attempt)
 
             except httpx.HTTPStatusError:
-                logger.exception(
-                    "Telegram HTTP xatosi: %s", method
-                )
+                logger.exception("Telegram HTTP xatosi")
                 raise
 
-        return {"ok": False, "description": "API retry limit"}
+            except ValueError:
+                logger.exception("Telegram javobi JSON emas")
+                raise
+
+        return {
+            "ok": False,
+            "description": "API retry limit",
+        }
 
     async def send_message(
         self,
@@ -190,9 +180,9 @@ class ChildBot(ABC):
             show_alert=show_alert,
         )
 
-    # --------------------------------------------------
-    # USER MANAGEMENT
-    # --------------------------------------------------
+    # ==================================================
+    # USERS
+    # ==================================================
 
     def track_user(self, chat_id: int):
         users = self.settings.setdefault("known_users", [])
@@ -201,40 +191,42 @@ class ChildBot(ABC):
             users.append(chat_id)
 
     def is_blocked(self, chat_id: int) -> bool:
-        return chat_id in self.settings.get("blocked_users", [])
+        blocked = self.settings.get("blocked_users", [])
+        return str(chat_id) in {str(x) for x in blocked}
 
     def block_user(self, chat_id: int):
         blocked = self.settings.setdefault("blocked_users", [])
 
-        if chat_id not in blocked:
+        if not self.is_blocked(chat_id):
             blocked.append(chat_id)
 
     def unblock_user(self, chat_id: int):
         blocked = self.settings.setdefault("blocked_users", [])
-
-        if chat_id in blocked:
-            blocked.remove(chat_id)
+        self.settings["blocked_users"] = [
+            x for x in blocked if str(x) != str(chat_id)
+        ]
 
     def is_owner(self, chat_id: int) -> bool:
-        return int(chat_id) == int(
-            self.settings.get("owner_telegram_id") or 0
-        )
+        owner_id = self.settings.get("owner_telegram_id")
+
+        try:
+            return int(chat_id) == int(owner_id)
+        except (TypeError, ValueError):
+            return False
 
     def is_admin(self, chat_id: int) -> bool:
         admins = self.settings.get("admins", [])
-
         return (
             self.is_owner(chat_id)
-            or chat_id in admins
-            or str(chat_id) in [str(x) for x in admins]
+            or str(chat_id) in {str(x) for x in admins}
         )
 
     def get_ad_text(self):
         return self.settings.get("ad_text")
 
-    # --------------------------------------------------
+    # ==================================================
     # BALANCE AND POINTS
-    # --------------------------------------------------
+    # ==================================================
 
     def get_balance(self, chat_id: int) -> int:
         balances = self.settings.get("user_balances", {})
@@ -246,7 +238,6 @@ class ChildBot(ABC):
 
         points = self.settings.setdefault("user_points", {})
         key = str(chat_id)
-
         points[key] = int(points.get(key, 0)) + amount
 
     def get_points(self, chat_id: int) -> int:
@@ -256,17 +247,17 @@ class ChildBot(ABC):
 
     def get_level(self, chat_id: int) -> str:
         points = self.get_points(chat_id)
-        level = self.LEVELS[0][1]
+        result = self.LEVELS[0][1]
 
         for threshold, name in self.LEVELS:
             if points >= threshold:
-                level = name
+                result = name
 
-        return level
+        return result
 
-    # --------------------------------------------------
+    # ==================================================
     # RATE LIMIT
-    # --------------------------------------------------
+    # ==================================================
 
     def check_rate_limit(
         self,
@@ -285,9 +276,9 @@ class ChildBot(ABC):
         history.append(now)
         return True
 
-    # --------------------------------------------------
+    # ==================================================
     # FORCED SUBSCRIPTION
-    # --------------------------------------------------
+    # ==================================================
 
     async def check_forced_subscription(
         self,
@@ -320,39 +311,46 @@ class ChildBot(ABC):
         )
 
     async def send_forced_sub_prompt(self, chat_id: int):
-        required = self.settings.get("required_channel", "")
-        username = str(required).lstrip("@")
-
-        link = f"https://t.me/{username}"
-
-        await self.call_api(
-            "sendMessage",
-            chat_id=chat_id,
-            text=(
-                "⚠️ Botdan foydalanish uchun "
-                "avval kanalga obuna bo'ling."
-            ),
-            reply_markup={
-                "inline_keyboard": [
-                    [
-                        {
-                            "text": "📢 Kanalga o'tish",
-                            "url": link,
-                        }
-                    ],
-                    [
-                        {
-                            "text": "✅ Tekshirish",
-                            "callback_data": "checksub",
-                        }
-                    ],
-                ]
-            },
+        required = str(
+            self.settings.get("required_channel", "")
         )
 
-    # --------------------------------------------------
-    # COMMON UPDATE PROCESSOR
-    # --------------------------------------------------
+        if not required:
+            return
+
+        if required.startswith("@"):
+            link = f"https://t.me/{required[1:]}"
+        elif required.startswith("https://t.me/"):
+            link = required
+        else:
+            link = None
+
+        buttons = []
+
+        if link:
+            buttons.append([
+                {
+                    "text": "📢 Kanalga o'tish",
+                    "url": link,
+                }
+            ])
+
+        buttons.append([
+            {
+                "text": "✅ Tekshirish",
+                "callback_data": "checksub",
+            }
+        ])
+
+        await self.send_message(
+            chat_id,
+            "⚠️ Botdan foydalanish uchun avval kanalga obuna bo'ling.",
+            reply_markup={"inline_keyboard": buttons},
+        )
+
+    # ==================================================
+    # COMMON UPDATE
+    # ==================================================
 
     async def process_common_update(
         self,
@@ -376,7 +374,6 @@ class ChildBot(ABC):
         if self.is_blocked(chat_id):
             return False
 
-        # Obuna tekshirish tugmasi spam limitdan mustasno.
         if callback.get("data") == "checksub":
             subscribed = await self.check_forced_subscription(chat_id)
 
@@ -396,6 +393,12 @@ class ChildBot(ABC):
             return False
 
         if not self.check_rate_limit(chat_id):
+            if callback:
+                await self.answer_callback(
+                    callback["id"],
+                    "⏳ Juda tez yuboryapsiz. Biroz kuting.",
+                    show_alert=True,
+                )
             return False
 
         if not await self.check_forced_subscription(chat_id):
@@ -412,9 +415,9 @@ class ChildBot(ABC):
 
         return True
 
-    # --------------------------------------------------
+    # ==================================================
     # UNIVERSAL USER COMMANDS
-    # --------------------------------------------------
+    # ==================================================
 
     async def handle_universal_user_commands(
         self,
@@ -455,12 +458,11 @@ class ChildBot(ABC):
                 return True
 
             medals = ["🥇", "🥈", "🥉"]
+            lines = []
 
-            lines = [
-                f"{medals[i] if i < 3 else str(i + 1) + '.'} "
-                f"{uid} — {score} ball"
-                for i, (uid, score) in enumerate(top)
-            ]
+            for i, (uid, score) in enumerate(top):
+                prefix = medals[i] if i < 3 else f"{i + 1}."
+                lines.append(f"{prefix} {uid} — {score} ball")
 
             await self.send_message(
                 chat_id,
@@ -472,9 +474,9 @@ class ChildBot(ABC):
 
         return False
 
-    # --------------------------------------------------
-    # OWNER AND ADMIN COMMANDS
-    # --------------------------------------------------
+    # ==================================================
+    # OWNER COMMANDS
+    # ==================================================
 
     async def handle_owner_commands(
         self,
@@ -490,7 +492,10 @@ class ChildBot(ABC):
         chat_id = message["chat"]["id"]
         text = (message.get("text") or "").strip()
 
-        # OWNER ONLY
+        if not self.is_admin(chat_id):
+            return False
+
+        # Faqat bot egasi
         if self.is_owner(chat_id):
 
             if text.startswith("/addadmin"):
@@ -506,7 +511,7 @@ class ChildBot(ABC):
                 uid = int(parts[1])
                 admins = self.settings.setdefault("admins", [])
 
-                if uid not in admins:
+                if not any(str(x) == str(uid) for x in admins):
                     admins.append(uid)
 
                 await self.save_settings(session)
@@ -529,10 +534,9 @@ class ChildBot(ABC):
                     return True
 
                 uid = int(parts[1])
-                admins = self.settings.setdefault("admins", [])
-
                 self.settings["admins"] = [
-                    x for x in admins if int(x) != uid
+                    x for x in self.settings.get("admins", [])
+                    if str(x) != str(uid)
                 ]
 
                 await self.save_settings(session)
@@ -552,8 +556,7 @@ class ChildBot(ABC):
                     "👮 <b>Adminlar:</b>\n\n"
                     + (
                         "\n".join(map(str, admins))
-                        if admins
-                        else "Qo'shimcha adminlar yo'q."
+                        if admins else "Qo'shimcha adminlar yo'q."
                     ),
                     parse_mode="HTML",
                 )
@@ -566,8 +569,7 @@ class ChildBot(ABC):
                     len(parts) != 3
                     or not parts[1].isdigit()
                     or not parts[2].isdigit()
-                    or int(parts[2]) <= 0
-                    or int(parts[2]) > 50_000_000
+                    or not 0 < int(parts[2]) <= 50_000_000
                 ):
                     await self.send_message(
                         chat_id,
@@ -598,8 +600,7 @@ class ChildBot(ABC):
                     len(parts) != 3
                     or not parts[1].isdigit()
                     or not parts[2].isdigit()
-                    or int(parts[2]) <= 0
-                    or int(parts[2]) > 50_000_000
+                    or not 0 < int(parts[2]) <= 50_000_000
                 ):
                     await self.send_message(
                         chat_id,
@@ -645,24 +646,38 @@ class ChildBot(ABC):
                 )
                 return True
 
-            if text.startswith("/majburiy"):
-                parts = text.split()
+            if text.startswith("/majburiy "):
+                parts = text.split(maxsplit=1)
 
-                if len(parts) != 2 or not parts[1].startswith("@"):
+                if len(parts) != 2:
                     await self.send_message(
                         chat_id,
                         "Foydalanish: /majburiy @kanal",
                     )
                     return True
 
-                self.settings["required_channel"] = parts[1]
+                channel = parts[1].strip()
+
+                if not (
+                    channel.startswith("@")
+                    or channel.startswith("-100")
+                    or channel.startswith("https://t.me/")
+                ):
+                    await self.send_message(
+                        chat_id,
+                        "❌ Kanal @username, -100... ID yoki t.me havola bo'lishi kerak.",
+                    )
+                    return True
+
+                self.settings["required_channel"] = channel
 
                 await self.save_settings(session)
                 await session.commit()
 
                 await self.send_message(
                     chat_id,
-                    "✅ Majburiy kanal o'rnatildi.",
+                    "✅ Majburiy kanal saqlandi. "
+                    "Botni kanalga admin qiling.",
                 )
                 return True
 
@@ -699,113 +714,105 @@ class ChildBot(ABC):
                 )
                 return True
 
-        # OWNER + ADMIN
-        if self.is_admin(chat_id):
+        # OWNER VA ADMIN
+        if text.startswith("/block"):
+            parts = text.split()
 
-            if text.startswith("/block"):
-                parts = text.split()
-
-                if len(parts) != 2 or not parts[1].isdigit():
-                    await self.send_message(
-                        chat_id,
-                        "Foydalanish: /block USER_ID",
-                    )
-                    return True
-
-                self.block_user(int(parts[1]))
-
-                await self.save_settings(session)
-                await session.commit()
-
+            if len(parts) != 2 or not parts[1].isdigit():
                 await self.send_message(
                     chat_id,
-                    "⛔ Foydalanuvchi bloklandi.",
+                    "Foydalanish: /block USER_ID",
                 )
                 return True
 
-            if text.startswith("/unblock"):
-                parts = text.split()
+            self.block_user(int(parts[1]))
 
-                if len(parts) != 2 or not parts[1].isdigit():
-                    await self.send_message(
-                        chat_id,
-                        "Foydalanish: /unblock USER_ID",
-                    )
-                    return True
+            await self.save_settings(session)
+            await session.commit()
 
-                self.unblock_user(int(parts[1]))
+            await self.send_message(
+                chat_id,
+                "⛔ Foydalanuvchi bloklandi.",
+            )
+            return True
 
-                await self.save_settings(session)
-                await session.commit()
+        if text.startswith("/unblock"):
+            parts = text.split()
 
+            if len(parts) != 2 or not parts[1].isdigit():
                 await self.send_message(
                     chat_id,
-                    "✅ Blokdan chiqarildi.",
+                    "Foydalanish: /unblock USER_ID",
                 )
                 return True
 
-            if text.startswith("/broadcast"):
-                broadcast_text = text[len("/broadcast"):].strip()
+            self.unblock_user(int(parts[1]))
 
-                if not broadcast_text:
-                    await self.send_message(
-                        chat_id,
-                        "Foydalanish: /broadcast XABAR",
+            await self.save_settings(session)
+            await session.commit()
+
+            await self.send_message(
+                chat_id,
+                "✅ Foydalanuvchi blokdan chiqarildi.",
+            )
+            return True
+
+        if text.startswith("/broadcast"):
+            broadcast_text = text[len("/broadcast"):].strip()
+
+            if not broadcast_text:
+                await self.send_message(
+                    chat_id,
+                    "Foydalanish: /broadcast XABAR",
+                )
+                return True
+
+            users = self.settings.get("known_users", [])
+
+            if len(users) > self.MAX_BROADCAST_USERS:
+                await self.send_message(
+                    chat_id,
+                    "❌ Foydalanuvchilar soni juda ko'p.",
+                )
+                return True
+
+            sent = 0
+            failed = 0
+
+            for uid in users:
+                if str(uid) == str(chat_id) or self.is_blocked(uid):
+                    continue
+
+                try:
+                    result = await self.send_message(
+                        uid,
+                        broadcast_text,
                     )
-                    return True
 
-                users = self.settings.get("known_users", [])
-
-                if len(users) > self.MAX_BROADCAST_USERS:
-                    await self.send_message(
-                        chat_id,
-                        "❌ Juda ko'p foydalanuvchi. "
-                        "Xabarni qismlarga bo'lib yuboring.",
-                    )
-                    return True
-
-                sent = 0
-                failed = 0
-
-                for uid in users:
-                    if uid == chat_id or self.is_blocked(uid):
-                        continue
-
-                    try:
-                        result = await self.send_message(
-                            uid,
-                            broadcast_text,
-                        )
-
-                        if result.get("ok"):
-                            sent += 1
-                        else:
-                            failed += 1
-
-                    except Exception:
+                    if result.get("ok"):
+                        sent += 1
+                    else:
                         failed += 1
-                        logger.exception(
-                            "Broadcast xatosi: %s", uid
-                        )
 
-                    await asyncio.sleep(0.05)
+                except Exception:
+                    failed += 1
+                    logger.exception("Broadcast xatosi: %s", uid)
 
-                await self.send_message(
-                    chat_id,
-                    f"📢 Yuborildi: {sent}\n"
-                    f"❌ Xatolik: {failed}",
-                )
-                return True
+                await asyncio.sleep(0.05)
+
+            await self.send_message(
+                chat_id,
+                f"📢 Yuborildi: {sent}\n❌ Xatolik: {failed}",
+            )
+            return True
 
         return False
 
-    # --------------------------------------------------
+    # ==================================================
     # CHILD BOT HANDLER
-    # --------------------------------------------------
+    # ==================================================
 
     @abstractmethod
     async def handle_update(self, update: dict) -> None:
-        """
-        Har bir bot turi o'zining update handlerini yozadi.
-        """
+        """Har bir bot turi o'z update handlerini amalga oshiradi."""
         raise NotImplementedError
