@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import io
 import json
+import logging
 import os
 from datetime import datetime, timedelta
 from urllib.parse import parse_qsl
@@ -38,7 +39,9 @@ from database.db import get_session, init_db
 from database.models import Bot as BotModel, BotStat, Referral, User
 
 PLATFORM_BOT_TOKEN = os.getenv("PLATFORM_BOT_TOKEN", "")
-PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "")
+PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "").rstrip("/")
+
+logger = logging.getLogger(__name__)
 
 # ------------------------------------------------------------------
 # Takroriy (duplicate) update'larning oldini olish.
@@ -189,26 +192,56 @@ async def _process_child_bot_update(bot_id: int, update: dict) -> None:
         return
 
     await child_bot.handle_update(update)
-    await _record_activity(bot_id, update)
+    try:
+        await _record_activity(bot_id, update)
+    except Exception:
+        logger.exception("Bot %s statistikasi yozilmadi", bot_id)
 
 
 async def _record_activity(bot_id: int, update: dict) -> None:
-    """Statistikani (Mini App dashboardidagi grafik) yangilaydi."""
+    """Kunlik statistikani NULL qiymatlardan himoyalangan holda yangilaydi."""
     today = datetime.utcnow().date()
+    day_start = datetime.combine(today, datetime.min.time())
+    next_day = day_start + timedelta(days=1)
+
     async with get_session() as session:
         result = await session.execute(
-            select(BotStat).where(BotStat.bot_id == bot_id, BotStat.date == today)
+            select(BotStat).where(
+                BotStat.bot_id == bot_id,
+                BotStat.date >= day_start,
+                BotStat.date < next_day,
+            )
         )
         stat = result.scalar_one_or_none()
-        if stat is None:
-            stat = BotStat(bot_id=bot_id, date=today)
-            session.add(stat)
 
-        if "message" in update:
+        if stat is None:
+            stat = BotStat(
+                bot_id=bot_id,
+                date=day_start,
+                new_users=0,
+                messages=0,
+                requests=0,
+                errors=0,
+                undelivered=0,
+            )
+            session.add(stat)
+            await session.flush()
+
+        # Eski bazada NULL bo'lib qolgan qiymatlarni 0 ga tenglaymiz.
+        stat.new_users = stat.new_users or 0
+        stat.messages = stat.messages or 0
+        stat.requests = stat.requests or 0
+        stat.errors = stat.errors or 0
+        stat.undelivered = stat.undelivered or 0
+
+        message = update.get("message") or {}
+        if message:
             stat.messages += 1
-        if update.get("message", {}).get("text") == "/start":
+
+        if message.get("text") == "/start":
             stat.new_users += 1
-        if "callback_query" in update:
+
+        if update.get("callback_query"):
             stat.requests += 1
 
         await session.commit()
